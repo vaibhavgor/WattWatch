@@ -143,6 +143,7 @@ pub fn run_daemon() {
                 OptimizationMode::Balanced => OptimizationMode::Performance,
                 OptimizationMode::Performance | OptimizationMode::Custom => OptimizationMode::Eco,
             };
+            auto_state.on_manual_mode_change();
             apply_mode(
                 &mut config,
                 &mut plans,
@@ -190,6 +191,7 @@ pub fn run_daemon() {
                         );
                     }
                     DaemonCommand::SetMode { mode } => {
+                        auto_state.on_manual_mode_change();
                         apply_mode(
                             &mut config,
                             &mut plans,
@@ -218,6 +220,7 @@ pub fn run_daemon() {
                         }
                     }
                     TrayAction::SetMode(m) => {
+                        auto_state.on_manual_mode_change();
                         apply_mode(
                             &mut config,
                             &mut plans,
@@ -285,13 +288,15 @@ pub fn run_daemon() {
             let dt = now.duration_since(last_eval).as_secs_f64();
             if dt >= 1.0 {
                 last_eval = now;
-                if let Some((new_mode, _reason)) = auto_state.evaluate(
+                if let Some((new_mode, reason)) = auto_state.evaluate(
                     dt,
                     &config,
                     snap.cpu_usage_pct,
                     snap.gpu.util_pct,
+                    if snap.gpu.available { snap.gpu.power_w } else { 0.0 },
                     snap.is_peak_tariff,
                 ) {
+                    log_auto_switch(config.active_mode, new_mode, &reason);
                     apply_mode(
                         &mut config,
                         &mut plans,
@@ -362,6 +367,23 @@ pub fn run_daemon() {
     }
     telemetry.stop();
     let _ = config.save();
+}
+
+fn log_auto_switch(from: OptimizationMode, to: OptimizationMode, reason: &str) {
+    use std::io::Write;
+    let dir = crate::config::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("auto_switch.log");
+    // Rotate if over ~64 KB
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 65_536 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{ts}] {} -> {} ({reason})", from.label(), to.label());
+    }
 }
 
 fn apply_mode(

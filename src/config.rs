@@ -422,7 +422,7 @@ fn default_gaming_plan() -> String {
 }
 
 fn default_game_gpu_pct() -> f32 {
-    45.0
+    70.0
 }
 
 fn default_eco_hz() -> u32 {
@@ -503,8 +503,8 @@ impl Default for AutoOptimizerConfig {
             idle_seconds: 120,
             idle_cpu_threshold_pct: 20.0,
             boost_on_heavy_load: true,
-            heavy_cpu_pct: 70.0,
-            heavy_gpu_pct: 45.0,
+            heavy_cpu_pct: 75.0,
+            heavy_gpu_pct: 70.0,
             apply_gpu_limit: false,
         }
     }

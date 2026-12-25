@@ -56,39 +56,77 @@ pub fn user_idle_seconds() -> f64 {
 /// 2. Foreground window executable path inside Steam / Epic / Xbox / Riot / GOG / Ubisoft game folders
 /// 3. User-configured custom game `.exe` names
 pub fn detect_active_game(custom_exes_csv: &str) -> Option<String> {
-    // 1. Fullscreen exclusive D3D game
+    // Check foreground window FIRST so fullscreen browsers/videos/editors never trigger Gaming mode
+    let fg_path = foreground_exe_path();
+    if let Some(ref path) = fg_path {
+        let lower_name = exe_file_name(path).to_lowercase();
+        let is_non_game = matches!(
+            lower_name.as_str(),
+            "explorer.exe"
+                | "chrome.exe"
+                | "msedge.exe"
+                | "firefox.exe"
+                | "brave.exe"
+                | "opera.exe"
+                | "vivaldi.exe"
+                | "code.exe"
+                | "wattwatch.exe"
+                | "windowsterminal.exe"
+                | "powershell.exe"
+                | "cmd.exe"
+                | "discord.exe"
+                | "spotify.exe"
+                | "vlc.exe"
+                | "mpv.exe"
+                | "obs64.exe"
+                | "steam.exe"
+                | "steamwebhelper.exe"
+                | "epicgameslauncher.exe"
+                | "riotclientservices.exe"
+                | "riotclientux.exe"
+                | "galaxyclient.exe"
+                | "upc.exe"
+                | "eadesktop.exe"
+                | "battle.net.exe"
+        );
+        if is_non_game {
+            return None;
+        }
+        // Skip crash reporters, overlays, updaters, and anti-cheat splash windows
+        let helper_markers = [
+            "crashhandler",
+            "crashreporter",
+            "errorreporter",
+            "gameoverlayui",
+            "unrealcefsubprocess",
+            "unitycrashhandler",
+            "easyanticheat",
+            "battleye",
+            "vcredist",
+            "dxsetup",
+            "updater",
+            "launcher.exe",
+        ];
+        if helper_markers.iter().any(|m| lower_name.contains(m)) {
+            return None;
+        }
+    }
+
+    // 1. Fullscreen exclusive D3D game (non-ignored foreground app)
     let mut state: i32 = 0;
     if unsafe { SHQueryUserNotificationState(&mut state) } == 0
         && state == QUNS_RUNNING_D3D_FULL_SCREEN
     {
-        if let Some(fg) = foreground_exe_path() {
+        if let Some(fg) = fg_path {
             return Some(exe_file_name(&fg));
         }
         return Some("Fullscreen 3D Game".to_string());
     }
 
     // 2. Check foreground window executable path/name
-    let path = foreground_exe_path()?;
+    let path = fg_path?;
     let lower_path = path.to_lowercase();
     let lower_name = exe_file_name(&path).to_lowercase();
-
-    // Ignore browsers, terminals, editors, and our own app
-    if matches!(
-        lower_name.as_str(),
-        "explorer.exe"
-            | "chrome.exe"
-            | "msedge.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "code.exe"
-            | "wattwatch.exe"
-            | "windowsterminal.exe"
-            | "powershell.exe"
-            | "cmd.exe"
-            | "discord.exe"
-    ) {
-        return None;
-    }
 
     // User custom exe list
     for raw in custom_exes_csv.split(',') {
@@ -111,23 +149,7 @@ pub fn detect_active_game(custom_exes_csv: &str) -> Option<String> {
         "\\rockstar games\\",
     ];
     if game_path_markers.iter().any(|m| lower_path.contains(m)) {
-        // Skip launchers themselves
-        let is_launcher = matches!(
-            lower_name.as_str(),
-            "steam.exe"
-                | "steamwebhelper.exe"
-                | "epicgameslauncher.exe"
-                | "riotclientservices.exe"
-                | "riotclientux.exe"
-                | "galaxyclient.exe"
-                | "upc.exe"
-                | "eadesktop.exe"
-                | "battle.net.exe"
-                | "launcher.exe"
-        );
-        if !is_launcher {
-            return Some(exe_file_name(&path));
-        }
+        return Some(exe_file_name(&path));
     }
 
     None
@@ -365,23 +387,35 @@ pub fn apply_profile(
 pub struct AutoOptimizerState {
     pub idle_elapsed_secs: f64,
     pub heavy_elapsed_secs: f64,
+    pub game_confirm_secs: f64,
     pub game_grace_secs: f64,
     pub cooldown_secs: f64,
     pub detected_game: Option<String>,
 }
 
 impl AutoOptimizerState {
+    /// Clears transient load/game timers after a manual user mode switch.
+    pub fn on_manual_mode_change(&mut self) {
+        self.heavy_elapsed_secs = 0.0;
+        self.game_confirm_secs = 0.0;
+        self.game_grace_secs = 0.0;
+        self.detected_game = None;
+        self.cooldown_secs = 25.0;
+    }
+
     pub fn evaluate(
         &mut self,
         dt: f64,
         cfg: &AppConfig,
         cpu_pct: f32,
         gpu_pct: f32,
+        gpu_watts: f64,
         is_peak_tariff: bool,
     ) -> Option<(OptimizationMode, String)> {
         if !cfg.auto_opt.enabled {
             self.idle_elapsed_secs = 0.0;
             self.heavy_elapsed_secs = 0.0;
+            self.game_confirm_secs = 0.0;
             self.game_grace_secs = 0.0;
             self.detected_game = None;
             return None;
@@ -391,30 +425,36 @@ impl AutoOptimizerState {
             self.cooldown_secs = (self.cooldown_secs - dt).max(0.0);
         }
 
-        // 1. Game detection (D3D fullscreen / Steam/Epic/Riot/Xbox path / custom exe)
+        // 1. Game detection (non-ignored D3D fullscreen / game store path / custom exe)
         let game_now = if cfg.auto_opt.detect_games {
             detect_active_game(&cfg.auto_opt.custom_game_exes)
         } else {
             None
         };
         if let Some(ref g) = game_now {
-            self.detected_game = Some(g.clone());
-            self.game_grace_secs = 12.0; // Hold gaming mode for 12s during alt-tab
-        } else if self.game_grace_secs > 0.0 {
-            self.game_grace_secs = (self.game_grace_secs - dt).max(0.0);
-            if self.game_grace_secs == 0.0 {
-                self.detected_game = None;
+            self.game_confirm_secs = (self.game_confirm_secs + dt).min(10.0);
+            if self.game_confirm_secs >= 2.0 {
+                self.detected_game = Some(g.clone());
+                self.game_grace_secs = 12.0; // Hold gaming mode for 12s during alt-tab
+            }
+        } else {
+            self.game_confirm_secs = 0.0;
+            if self.game_grace_secs > 0.0 {
+                self.game_grace_secs = (self.game_grace_secs - dt).max(0.0);
+                if self.game_grace_secs == 0.0 {
+                    self.detected_game = None;
+                }
             }
         }
         let in_game = self.detected_game.is_some();
 
-        // 2. Heavy GPU/CPU load detection
-        let is_heavy = cpu_pct >= cfg.auto_opt.heavy_cpu_pct
-            || gpu_pct >= cfg.auto_opt.heavy_gpu_pct;
+        // 2. Heavy GPU/CPU load detection (capped & requires real GPU wattage so video decode doesn't false-trigger)
+        let gpu_really_heavy = gpu_pct >= cfg.auto_opt.heavy_gpu_pct && gpu_watts >= 45.0;
+        let is_heavy = cpu_pct >= cfg.auto_opt.heavy_cpu_pct || gpu_really_heavy;
         if is_heavy {
-            self.heavy_elapsed_secs += dt;
+            self.heavy_elapsed_secs = (self.heavy_elapsed_secs + dt).min(30.0);
         } else {
-            self.heavy_elapsed_secs = (self.heavy_elapsed_secs - dt * 0.5).max(0.0);
+            self.heavy_elapsed_secs = (self.heavy_elapsed_secs - dt * 2.0).max(0.0);
         }
 
         // 3. Real human idle detection (GetLastInputInfo + low GPU/CPU guard for video playback)
@@ -461,13 +501,17 @@ impl AutoOptimizerState {
             return Some((OptimizationMode::Performance, format!("game detected: {name}")));
         }
 
-        // Priority B: Sustained heavy CPU/GPU load -> Performance
+        // Priority B: Sustained heavy CPU/GPU load right now -> Performance
         if cfg.auto_opt.boost_on_heavy_load
-            && self.heavy_elapsed_secs >= 5.0
+            && is_heavy
+            && self.heavy_elapsed_secs >= 8.0
             && cfg.active_mode != OptimizationMode::Performance
         {
             self.cooldown_secs = 15.0;
-            return Some((OptimizationMode::Performance, "heavy load detected".to_string()));
+            return Some((
+                OptimizationMode::Performance,
+                format!("heavy load (CPU {cpu_pct:.0}%, GPU {gpu_pct:.0}% @ {gpu_watts:.0}W)"),
+            ));
         }
 
         // Priority C: User idle for N seconds -> Eco (Power saver)
@@ -491,13 +535,14 @@ impl AutoOptimizerState {
             return Some((OptimizationMode::Eco, "peak electricity rate".to_string()));
         }
 
-        // Priority E: Game exited / load subsided -> back to Balanced
+        // Priority E: Game exited & load subsided -> back to Balanced
         if !in_game
             && !is_heavy
             && self.idle_elapsed_secs < cfg.auto_opt.idle_seconds as f64
             && !(cfg.auto_opt.eco_on_peak_tariff && is_peak_tariff)
             && cfg.active_mode == OptimizationMode::Performance
         {
+            self.heavy_elapsed_secs = 0.0;
             self.cooldown_secs = 10.0;
             return Some((OptimizationMode::Balanced, "back to normal work".to_string()));
         }
