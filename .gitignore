@@ -1,0 +1,11 @@
+/target/
+*.tmp
+*.log
+config.json
+history.json
+live.json
+command.json
+wattwatch-export-*.csv
+wattwatch-report-*.html
+.DS_Store
+Thumbs.db

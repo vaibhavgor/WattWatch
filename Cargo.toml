@@ -1,0 +1,20 @@
+[package]
+name = "wattwatch"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Windows taskbar/tray power draw monitor, electricity cost tracker, and power/performance optimizer in Rust"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tray-icon = "0.19"
+chrono = { version = "0.4", features = ["clock"] }
+dirs = "5.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
